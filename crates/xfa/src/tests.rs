@@ -14,6 +14,7 @@ use crate::fixtures::{
 use crate::layout::Item;
 use crate::layout::WidgetKind;
 use crate::model::*;
+use crate::parse::measure_css;
 use crate::script::{NodeKind, Overrides, apply_overrides, fields_by_som, form_tree, overrides, rerender, set_overrides};
 
 /// The widgets laid out on `page`, in order.
@@ -26,18 +27,75 @@ fn texts(page: &Page) -> Vec<String> {
     page.items.iter().filter_map(|i| if let Item::Text(s) = i { Some(s.text.clone()) } else { None }).collect()
 }
 
-/// Measurements in points, inches, millimeters and centimeters convert to points, a bare
-/// number is points, and an `em` length, a non-number or a NaN is `None`.
+/// Measurements in points, inches, millimeters and centimeters convert to points; per XFA 3.3
+/// §Measurements (p. 36–38), a bare number is inches in template attributes (`measure`) and
+/// points in rich-text CSS (`measure_css`); an `em` length, a non-number or a NaN is `None`.
 #[test]
 fn measurements_convert_to_points() {
     assert_eq!(measure("72pt"), Some(72.0));
     assert_eq!(measure("1in"), Some(72.0));
+    assert_eq!(measure("1"), measure("1in"));
+    assert_eq!(measure("1"), Some(72.0));
     assert!((measure("25.4mm").unwrap() - 72.0).abs() < 1e-9);
     assert!((measure("2.54cm").unwrap() - 72.0).abs() < 1e-9);
-    assert_eq!(measure(" 12 "), Some(12.0));
+    assert_eq!(measure(" 12 "), Some(864.0));
+    assert_eq!(measure("0"), Some(0.0));
     assert_eq!(measure("3em"), None);
     assert_eq!(measure("abc"), None);
     assert_eq!(measure("NaNpt"), None);
+    // Rich-text CSS keeps bare numbers as points.
+    assert_eq!(measure_css(" 12 "), Some(12.0));
+    assert_eq!(measure_css("12"), Some(12.0));
+    assert_eq!(measure_css("1in"), Some(72.0));
+    assert_eq!(measure_css("0"), Some(0.0));
+    assert_eq!(measure_css("3em"), None);
+}
+
+/// Bare measurement attributes in a template are inches (XFA 3.3 §Measurements, p. 36–38),
+/// so `x="0.5" y="1" w="3in" h="10mm"` places the field and draw at x=36pt, y=72pt, w=216pt,
+/// h≈28.35pt.
+#[test]
+fn bare_template_measurements_lay_out_as_inches() {
+    let xdp = r#"<xdp:xdp xmlns:xdp="http://ns.adobe.com/xdp/"><template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+<subform name="form" layout="position">
+ <pageSet><pageArea name="p"><contentArea x="0" y="0" w="8.5in" h="11in"/><medium short="8.5in" long="11in"/></pageArea></pageSet>
+ <field name="box" x="0.5" y="1" w="3in" h="10mm"><ui><textEdit/></ui></field>
+ <draw name="panel" x="0.5" y="1" w="3in" h="10mm"><border><fill><color value="220,220,220"/></fill></border></draw>
+</subform>
+</template></xdp:xdp>"#;
+    let form = layout_xml(xdp).unwrap();
+    let page = &form.pages[0];
+    let expected_h = 10.0 * 72.0 / 25.4;
+    let field = widgets(page).into_iter().find(|w| w.name == "box").unwrap();
+    assert!((field.rect.x - 36.0).abs() < 0.01, "field x should be 0.5in = 36pt: {:?}", field.rect);
+    assert!((field.rect.y - 72.0).abs() < 0.01, "field y should be 1in = 72pt: {:?}", field.rect);
+    assert!((field.rect.w - 216.0).abs() < 0.01, "field w should be 3in = 216pt: {:?}", field.rect);
+    assert!((field.rect.h - expected_h).abs() < 0.01, "field h should be 10mm ≈ 28.35pt: {:?}", field.rect);
+    let fill_rect = page.items.iter().find_map(|i| if let Item::Fill { rect, .. } = i { Some(rect) } else { None }).unwrap();
+    assert!((fill_rect.x - 36.0).abs() < 0.01 && (fill_rect.y - 72.0).abs() < 0.01, "draw origin: {fill_rect:?}");
+    assert!((fill_rect.w - 216.0).abs() < 0.01 && (fill_rect.h - expected_h).abs() < 0.01, "draw size: {fill_rect:?}");
+}
+
+/// Template `<font size="1"/>` is a 1-inch (72 pt) font per XFA 3.3 §Measurements Example 2.5,
+/// while rich-text XHTML/CSS `style="font-size:12"` keeps treating a bare number as 12 pt.
+#[test]
+fn bare_font_size_is_inches_in_template_and_points_in_rich_text_css() {
+    let xdp = r#"<xdp:xdp xmlns:xdp="http://ns.adobe.com/xdp/"><template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+<subform name="form" layout="tb">
+ <pageSet><pageArea name="p"><contentArea x="0.5in" y="0.5in" w="7.5in" h="10in"/><medium short="8.5in" long="11in"/></pageArea></pageSet>
+ <draw name="big" w="6in" h="2in"><font typeface="Arial" size="1"/><value><text>OneInch</text></value></draw>
+ <draw name="rich" w="6in" h="1in"><font typeface="Arial" size="10pt"/><value><exData contentType="text/html"><body xmlns="http://www.w3.org/1999/xhtml"><p><span style="font-size:12">TwelvePt</span></p></body></exData></value></draw>
+</subform>
+</template></xdp:xdp>"#;
+    let (tpl, _) = parse(xdp).unwrap();
+    let Node::Draw(big) = &tpl.root.children[0] else { panic!("expected first draw") };
+    assert_eq!(big.common.font.size, Some(72.0), "template <font size=\"1\"/> is 72pt");
+    let form = layout_xml(xdp).unwrap();
+    let spans: Vec<&text::Span> = form.pages[0].items.iter().filter_map(|i| if let Item::Text(s) = i { Some(s) } else { None }).collect();
+    let one_inch = spans.iter().find(|s| s.text == "OneInch").unwrap();
+    let twelve_pt = spans.iter().find(|s| s.text == "TwelvePt").unwrap();
+    assert!((one_inch.face.size - 72.0).abs() < 0.01, "laid-out template font size should be 72pt: {}", one_inch.face.size);
+    assert!((twelve_pt.face.size - 12.0).abs() < 0.01, "laid-out CSS font-size:12 should stay 12pt: {}", twelve_pt.face.size);
 }
 
 /// Two draws of the same text, one at `fontHorizontalScale="80%"`, each 90% as wide as the
@@ -595,6 +653,58 @@ fn tables_break_across_pages_and_repeat_their_header_row() {
     let all: Vec<&str> = form.pages.iter().flat_map(|p| widgets(p).into_iter().map(|w| w.name.as_str()).collect::<Vec<_>>()).collect();
     assert_eq!(all.iter().filter(|n| n.starts_with("from")).count(), 40);
     assert_eq!(all.len(), all.iter().collect::<std::collections::HashSet<_>>().len(), "field names are unique");
+}
+
+/// A form a viewer saved with its pages drawn, holding only its signature box, is laid out from
+/// its template when its configuration says it must be rendered dynamically: its other fields
+/// live there. Signed, it is left as saved (laying it out would change what was signed), as it is
+/// without that configuration or with `forbidden`.
+#[test]
+fn a_form_saved_with_its_pages_is_laid_out_when_it_requires_dynamic_rendering() {
+    let open = |render: &str, signed: bool| Document::open(Arc::new(crate::fixtures::saved_with_pages_shell(render, signed))).unwrap();
+    let mut doc = open("required", false);
+    assert!(is_dynamic(&doc));
+    let report = render_into(&mut doc).unwrap();
+    assert_eq!(report.fields, 2, "the text field from the template, and the signature box");
+    assert!(!is_dynamic(&open("required", true)), "signed: left as saved");
+    assert!(!is_dynamic(&open("", false)), "no configuration: the fields it has are the form's");
+    assert!(!is_dynamic(&open("forbidden", false)));
+    // A box under nested fields is found; past the 32 levels looked at, the form counts as signed.
+    let deep = |depth: usize| Document::open(Arc::new(crate::fixtures::deep_saved_with_pages_shell(depth))).unwrap();
+    assert!(is_dynamic(&deep(5)), "nested, unsigned");
+    assert!(!is_dynamic(&deep(40)), "too deep to tell: as if signed");
+    // The page lists the box under its new number, and the box knows its parent.
+    let doc = deep(5);
+    let page = doc.get(pdfcraft_cos::ObjRef::new(3, 0));
+    let annot = page.as_dict().and_then(|d| d.get(b"Annots")).and_then(|a| a.as_array().and_then(|a| a.first().cloned())).and_then(|a| a.as_ref());
+    let widget = annot.map(|r| doc.get(r));
+    assert_eq!(widget.as_ref().and_then(|w| w.as_dict().and_then(|d| d.name(b"FT")).map(<[u8]>::to_vec)), Some(b"Sig".to_vec()));
+    assert!(widget.as_ref().and_then(|w| w.as_dict().map(|d| d.contains(b"Parent"))).unwrap_or(false));
+}
+
+/// Only the configuration packet's `acrobat/acrobat7/dynamicRender` asks for dynamic rendering:
+/// not the same element elsewhere, another element that starts with `config`, or another value.
+#[test]
+fn dynamic_rendering_is_read_from_the_configuration_only() {
+    let required = crate::packets::requires_dynamic_render;
+    let config = |inner: &str| {
+        format!(
+            r#"<xdp:xdp xmlns:xdp="http://ns.adobe.com/xdp/"><config xmlns="http://www.xfa.org/schema/xci/3.1/">{inner}</config><template/></xdp:xdp>"#
+        )
+    };
+    assert!(required(&config("<acrobat><acrobat7><dynamicRender> required </dynamicRender></acrobat7></acrobat>")));
+    assert!(!required(&config("<acrobat><acrobat7><dynamicRender>forbidden</dynamicRender></acrobat7></acrobat>")));
+    assert!(!required(&config("<acrobat><dynamicRender>required</dynamicRender></acrobat>")), "not under acrobat7");
+    assert!(!required(&config("")));
+    assert!(!required("<configuration><acrobat><acrobat7><dynamicRender>required</dynamicRender></acrobat7></acrobat></configuration>"));
+    assert!(!required("<template><acrobat><acrobat7><dynamicRender>required</dynamicRender></acrobat7></acrobat></template>"));
+    assert!(!required("<config><acrobat><acrobat7><dynamicRender>required"), "no end tag");
+    // A data node named `config` before the configuration packet is not the configuration.
+    let data_first = r#"<xdp:xdp xmlns:xdp="http://ns.adobe.com/xdp/"><xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/"><xfa:data><form><config>x</config></form></xfa:data></xfa:datasets><config xmlns="http://www.xfa.org/schema/xci/3.1/"><acrobat><acrobat7><dynamicRender>required</dynamicRender></acrobat7></acrobat></config><template/></xdp:xdp>"#;
+    assert!(required(data_first), "the configuration packet after a data node named config");
+    let only_data = r#"<xdp:xdp xmlns:xdp="http://ns.adobe.com/xdp/"><xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/"><xfa:data><config><acrobat><acrobat7><dynamicRender>required</dynamicRender></acrobat7></acrobat></config></xfa:data></xfa:datasets><template/></xdp:xdp>"#;
+    assert!(!required(only_data), "a data node shaped like a configuration");
+    assert!(required("<config><acrobat><acrobat7><dynamicRender>required</dynamicRender></acrobat7></acrobat></config>"), "a bare config packet");
 }
 
 /// Laying a dynamic form out into its PDF replaces the placeholder page with the template's pages
@@ -2841,10 +2951,10 @@ fn a_buttons_box_is_the_whole_field_whatever_its_margins() {
 /// body page (and listed a copy of its fields per page).
 #[test]
 fn page_area_without_occur_serves_every_body_page() {
+    // The first section has no break: a startNew break there would open a blank first page.
     let section = |n: u32| {
-        format!(
-            r#"<subform name="s{n}" layout="tb"><breakBefore targetType="pageArea" startNew="1"/><field name="f{n}" w="2in" h="0.3in"><ui><textEdit/></ui></field></subform>"#
-        )
+        let brk = if n == 1 { "" } else { r#"<breakBefore targetType="pageArea" startNew="1"/>"# };
+        format!(r#"<subform name="s{n}" layout="tb">{brk}<field name="f{n}" w="2in" h="0.3in"><ui><textEdit/></ui></field></subform>"#)
     };
     let xdp = format!(
         r##"<?xml version="1.0" encoding="UTF-8"?>
@@ -2881,10 +2991,10 @@ fn page_master_content_repeated_on_each_page_has_its_own_som_index() {
     // One page area (no occur limit) serves three body pages and carries a field in its own
     // master content. Each page's copy of that field gets the page area's instance index, so the
     // three do not share one SOM path (and one data node).
+    // The first section has no break: a startNew break there would open a blank first page.
     let section = |n: u32| {
-        format!(
-            r#"<subform name="s{n}" layout="tb"><breakBefore targetType="pageArea" startNew="1"/><field name="f{n}" w="2in" h="0.3in"><ui><textEdit/></ui></field></subform>"#
-        )
+        let brk = if n == 1 { "" } else { r#"<breakBefore targetType="pageArea" startNew="1"/>"# };
+        format!(r#"<subform name="s{n}" layout="tb">{brk}<field name="f{n}" w="2in" h="0.3in"><ui><textEdit/></ui></field></subform>"#)
     };
     let xdp = format!(
         r##"<?xml version="1.0" encoding="UTF-8"?>
@@ -5438,7 +5548,7 @@ fn repeated_script_events_hold_a_bounded_amount_of_script() {
     let live = form_tree(&tpl, None, &Overrides::default());
     assert!(!live.events.is_empty());
     let held: usize = live.events.iter().map(|e| e.script.len()).sum();
-    assert!(held <= crate::script::MAX_EVENT_SCRIPT_BYTES, "{held} bytes of script held by {} events", live.events.len());
+    assert!(held <= crate::script::MAX_LIVE_FORM_BYTES, "{held} bytes of script held by {} events", live.events.len());
     assert!(live.truncated, "{held} bytes, {} events", live.events.len());
 }
 
@@ -5777,7 +5887,7 @@ fn named_page_area_breaks_switch_between_portrait_and_landscape_masters() {
         .unwrap_or(0.0);
     assert!(pos_right > 600.0, "f_pos at x=200mm on landscape page is not clipped: {pos_right}");
 
-    // When the very first subform targets Page3, page 1 itself uses Page3 without an extra blank page,
+    // When the very first subform targets Page3 without startNew, page 1 itself uses Page3,
     // `<overflow target="…"/>` directs overflow pages to a named master, and `<breakAfter target="…"/>`
     // switches the following page master.
     let first_landscape = r##"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
@@ -5787,7 +5897,7 @@ fn named_page_area_breaks_switch_between_portrait_and_landscape_masters() {
    <pageArea name="Page3" id="PA3"><contentArea x="25mm" y="25mm" w="247mm" h="160mm"/><medium stock="a4" short="210mm" long="297mm" orientation="landscape"/></pageArea>
   </pageSet>
   <subform name="first" layout="tb">
-   <breakBefore target="#pageSet.Page3[0]" targetType="pageArea" startNew="1"/>
+   <breakBefore target="#pageSet.Page3[0]" targetType="pageArea"/>
    <overflow target="pageSet.#PA1"/>
    <breakAfter target="Page3" targetType="pageArea"/>
    <field name="f1" w="220mm" h="100mm"><ui><textEdit/></ui></field>
@@ -6129,10 +6239,10 @@ fn a_row_outside_a_table_keeps_its_minimum_height() {
 /// pages keep the field.
 #[test]
 fn a_script_hiding_master_content_on_one_page_hides_it_there_only() {
+    // The first section has no break: a startNew break there would open a blank first page.
     let section = |n: u32| {
-        format!(
-            r#"<subform name="s{n}" layout="tb"><breakBefore targetType="pageArea" startNew="1"/><field name="f{n}" w="2in" h="0.3in"><ui><textEdit/></ui></field></subform>"#
-        )
+        let brk = if n == 1 { "" } else { r#"<breakBefore targetType="pageArea" startNew="1"/>"# };
+        format!(r#"<subform name="s{n}" layout="tb">{brk}<field name="f{n}" w="2in" h="0.3in"><ui><textEdit/></ui></field></subform>"#)
     };
     let xdp = format!(
         r##"<?xml version="1.0" encoding="UTF-8"?>
@@ -8675,4 +8785,87 @@ fn xfa_line_without_width_is_vertical_and_without_height_is_horizontal() {
         "a zero-height line is horizontal: {:?}",
         lines[5]
     );
+}
+
+/// A form whose table has a narrow first column (18pt) holding, in its footer row, a button
+/// without a width ("Add service", as on Minnesota DHS forms; #5436), `nested` in a flowed cell
+/// that gives itself 81pt or else as the cell itself, with a text field after the table.
+fn narrow_cell_button_form(nested: bool) -> String {
+    let button = r#"<field name="btnAdd" minH="11pt"><ui><button/></ui>
+      <caption><value><text>Add service</text></value><font typeface="Helvetica" size="9pt"/></caption>
+      <margin leftInset="6pt" rightInset="6pt" topInset="5pt" bottomInset="4pt"/>
+     </field>"#;
+    let cell = if nested { format!(r#"<subform name="sfAdd" layout="tb" w="81pt">{button}</subform>"#) } else { button.to_string() };
+    format!(
+        r#"<xdp:xdp xmlns:xdp="http://ns.adobe.com/xdp/">
+<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/"><subform name="form" layout="tb">
+ <pageSet><pageArea name="p"><contentArea x="36pt" y="36pt" w="540pt" h="720pt"/><medium short="612pt" long="792pt"/></pageArea></pageSet>
+ <subform name="body" layout="tb" w="540pt">
+  <subform name="table" layout="table" columnWidths="18pt 300pt">
+   <subform name="row" layout="row">
+    <field name="n" h="20pt"><ui><textEdit/></ui></field>
+    <field name="service" h="20pt"><ui><textEdit/></ui></field>
+   </subform>
+   <subform name="foot" layout="row">
+    {cell}
+    <draw w="300pt" h="20pt"><value><text>Grand total</text></value></draw>
+   </subform>
+  </subform>
+  <field name="after" w="300pt" h="20pt"><ui><textEdit/></ui></field>
+ </subform>
+</subform></template>
+</xdp:xdp>"#
+    )
+}
+
+/// The rectangle of the widget named `name` in `xml`'s layout.
+fn widget_rect(xml: &str, name: &str) -> Rect {
+    let form = layout_xml(xml).unwrap();
+    let all: Vec<&Widget> = form.pages.iter().flat_map(widgets).collect();
+    all.iter().find(|w| w.name == name).map(|w| w.rect).unwrap_or_else(|| panic!("no {name} in {all:?}"))
+}
+
+#[test]
+fn a_button_in_a_narrow_table_cell_keeps_its_caption_width() {
+    // A button without a width is as wide as its caption (XFA 3.3, "Text Layout with Growable
+    // Width", p. 278), also in a table cell narrower than that: drawn at its column's width, it
+    // used to be squeezed to the column, its caption wrapping letter by letter and the button
+    // running down over what follows the table (#5436).
+    let xml = narrow_cell_button_form(true);
+    let (button, after) = (widget_rect(&xml, "btnAdd"), widget_rect(&xml, "after"));
+    assert!(button.w > 18.0, "the button {button:?} is squeezed into its 18pt column");
+    assert!(button.w > button.h, "the button {button:?} is taller than wide: its caption wraps");
+    assert!(button.bottom() <= after.y + 0.01, "the button {button:?} runs into the field after the table {after:?}");
+}
+
+#[test]
+fn a_button_that_is_a_narrow_table_cell_is_as_tall_as_its_caption_at_the_columns_width() {
+    // A button that is itself a cell is drawn at its column's width, as every cell is: its row
+    // must then hold its caption wrapped at that width. Measured at its caption's width
+    // instead, the row was one line tall and the caption didn't fit the button drawn in it.
+    let button = widget_rect(&narrow_cell_button_form(false), "btnAdd");
+    let one_line = widget_rect(&narrow_cell_button_form(true), "btnAdd");
+    assert!(button.w <= 18.0 + 0.01, "the button {button:?} leaves its 18pt column");
+    // Between its 6pt insets the button has 6pt, too little for any word of its caption.
+    assert!(button.h >= one_line.h + text::line_height(9.0) - 0.01, "the button {button:?} has room for one line of its caption ({one_line:?})");
+}
+
+mod relayout_widgets;
+
+#[test]
+fn live_form_shares_the_value_allowance_between_fields_and_draws() {
+    let xml = r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+<subform name="form"><field name="field1"><value><text>value</text></value></field>
+<draw name="label1"><value><text>label</text></value></draw></subform></template>"#;
+    let (tpl, _) = crate::parse::parse(xml).unwrap();
+    let ov = Overrides::default();
+    let uses = std::collections::HashMap::new();
+    let fit = crate::script::form_tree_with_byte_limit(&tpl, None, &ov, &uses, "valuelabel".len());
+    assert!(!fit.truncated && fit.root.children.len() == 2);
+    assert_eq!(fit.root.children[0].value, "value");
+    assert_eq!(fit.root.children[1].value, "label");
+    let limited = crate::script::form_tree_with_byte_limit(&tpl, None, &ov, &uses, "value".len());
+    assert!(limited.truncated);
+    assert_eq!(limited.root.children[0].value, "value");
+    assert!(limited.root.children[1].value.is_empty());
 }
